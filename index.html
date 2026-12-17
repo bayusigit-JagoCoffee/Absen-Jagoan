@@ -60,7 +60,36 @@
 
 <script>
   const API_URL = 'https://script.google.com/macros/s/AKfycbx4NxESoF6otvkYAgqUJ5Q8tEkuD-prUt0FnukFRLzw-WBGdo0m7lXUqUiY54FwBXfT/exec';
+  const DEFAULT_TITLE = 'Absen & Antrian Depot';
   let timer = null;
+  let lastNotifiedStatus = '';
+
+  function bunyiDanGetarPanggilan() {
+    try {
+      if (navigator.vibrate) {
+        navigator.vibrate([250, 120, 250, 120, 400]);
+      }
+    } catch (e) {}
+
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const notes = [659.25, 880]; // E5 -> A5
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.15, ctx.currentTime + idx * 0.18);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.18 + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + idx * 0.18);
+        osc.stop(ctx.currentTime + idx * 0.18 + 0.36);
+      });
+    } catch (e) {}
+  }
 
   window.onload = function() {
     const savedId = localStorage.getItem('tiket_depot_id');
@@ -95,6 +124,7 @@
       const res = await resp.json();
 
       if (res && res.status === 'ok') {
+        lastNotifiedStatus = 'Menunggu';
         localStorage.setItem('tiket_depot_id', res.idTiket);
         tampilkanKartu();
         refreshStatus(res.idTiket);
@@ -125,6 +155,7 @@
 
       if (!res || res.status === 'not_found') {
         localStorage.removeItem('tiket_depot_id');
+        document.title = DEFAULT_TITLE;
         if (timer) clearInterval(timer);
         document.getElementById('view-tiket').classList.add('d-none');
         document.getElementById('view-form').classList.remove('d-none');
@@ -147,19 +178,27 @@
       const btnBaru = document.getElementById('btn-baru');
 
       if (t.status === 'Menunggu') {
+        document.title = `(${t.nomor}) Menunggu - ${DEFAULT_TITLE}`;
         box.className = 'alert alert-warning fw-bold py-3';
         box.innerText = '⏳ MENUNGGU GILIRAN';
         btnBaru.classList.add('d-none');
       } else if (t.status === 'Dilayani') {
+        document.title = `🔔 GILIRAN ${t.nomor}! - ${DEFAULT_TITLE}`;
         box.className = 'alert alert-success fw-bold py-3 fs-5';
         box.innerHTML = `🔔 GILIRAN ANDA! Silakan ke Meja Admin${t.pic ? `<div class="small fw-normal mt-1">PIC: <strong>${t.pic}</strong></div>` : ''}`;
         btnBaru.classList.add('d-none');
+        if (lastNotifiedStatus !== 'Dilayani') {
+          bunyiDanGetarPanggilan();
+        }
       } else if (t.status === 'Selesai') {
+        document.title = DEFAULT_TITLE;
         box.className = 'alert alert-secondary fw-bold py-3';
         box.innerHTML = `✅ SELESAI DILAYANI${t.jamSelesai ? `<div class="small fw-normal mt-1">Jam Selesai: <strong>${t.jamSelesai}</strong></div>` : ''}`;
         btnBaru.classList.remove('d-none');
         if (timer) clearInterval(timer);
       }
+
+      lastNotifiedStatus = t.status;
     } catch (err) {
       console.error(err);
     }
@@ -167,6 +206,7 @@
 
   function resetTiket() {
     localStorage.removeItem('tiket_depot_id');
+    document.title = DEFAULT_TITLE;
     location.reload();
   }
 </script>
