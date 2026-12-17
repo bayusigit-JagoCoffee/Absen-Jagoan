@@ -1,0 +1,293 @@
+const SHEET_NAME = 'Antrian';
+const TZ = 'Asia/Jakarta';
+const ALLOWED_DOMAIN = 'jagocoffee.com';
+
+// Opsional: isi jika ingin memetakan email spesifik ke nama panggilan tertentu
+const PIC_MAP = {
+  // 'bayu@jagocoffee.com': 'Bayu',
+  // 'dayyana@jagocoffee.com': 'Dayyana',
+  // 'nanda@jagocoffee.com': 'Nanda',
+  // 'regi@jagocoffee.com': 'Regi',
+  // 'ana@jagocoffee.com': 'Ana',
+  // 'aziza@jagocoffee.com': 'Aziza',
+  // 'tiara@jagocoffee.com': 'Tiara'
+};
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function getToday() {
+  return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+}
+
+function getNowTime() {
+  return Utilities.formatDate(new Date(), TZ, 'HH:mm:ss');
+}
+
+function normalizeDateStr(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    return Utilities.formatDate(val, TZ, 'yyyy-MM-dd');
+  }
+  const str = String(val).trim();
+  const dmy = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (dmy) {
+    const yyyy = dmy[3];
+    const mm = String(dmy[2]).padStart(2, '0');
+    const dd = String(dmy[1]).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  return str.slice(0, 10);
+}
+
+function formatTimeStr(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    return Utilities.formatDate(val, TZ, 'HH:mm:ss');
+  }
+  const str = String(val).trim();
+  const match = str.match(/(\d{1,2}:\d{2}(?::\d{2})?)/);
+  return match ? match[1] : str;
+}
+
+function getAntrianSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    throw new Error(`Sheet "${SHEET_NAME}" tidak ditemukan.`);
+  }
+  return sheet;
+}
+
+function formatPicName(email) {
+  const clean = String(email || '').trim().toLowerCase();
+  if (PIC_MAP[clean]) return PIC_MAP[clean];
+  const localPart = clean.split('@')[0] || clean;
+  return localPart
+    .split(/[._-]/)
+    .filter(Boolean)
+    .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+// Verifikasi Google ID Token dari halaman Admin di GitHub
+function verifyAdminToken(idToken) {
+  if (!idToken) {
+    throw new Error('Token login admin tidak ditemukan.');
+  }
+  const url = 'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken);
+  const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) {
+    throw new Error('Token Google tidak valid atau sudah kedaluwarsa.');
+  }
+  const payload = JSON.parse(res.getContentText());
+  const email = String(payload.email || '').trim().toLowerCase();
+  const emailVerified = String(payload.email_verified) === 'true';
+
+  if (!emailVerified || !email.endsWith('@' + ALLOWED_DOMAIN)) {
+    throw new Error(`Akses ditolak. Gunakan akun @${ALLOWED_DOMAIN}.`);
+  }
+
+  return {
+    email: email,
+    nama: formatPicName(email)
+  };
+}
+
+function doGet(e) {
+  try {
+    const p = (e && e.parameter) ? e.parameter : {};
+    const action = String(p.action || '').trim();
+
+    if (action === 'status') {
+      return jsonResponse(cekStatusTiket(p.idTiket || ''));
+    }
+
+    if (action === 'adminList') {
+      verifyAdminToken(p.idToken || '');
+      return jsonResponse({ status: 'ok', list: getAdminQueueData() });
+    }
+
+    return jsonResponse({ status: 'ok', message: 'Antrian Depot API aktif.' });
+  } catch (err) {
+    return jsonResponse({ status: 'error', message: err.message || String(err) });
+  }
+}
+
+function doPost(e) {
+  try {
+    const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    const body = JSON.parse(raw);
+    const action = String(body.action || '').trim();
+
+    if (action === 'daftar') {
+      const result = daftarAntrian(body.nama, body.keperluan);
+      return jsonResponse(result);
+    }
+
+    if (action === 'updateStatus') {
+      const admin = verifyAdminToken(body.idToken || '');
+      const result = updateStatusAdmin(body.idTiket, body.statusBaru, admin);
+      return jsonResponse(result);
+    }
+
+    return jsonResponse({ status: 'error', message: 'Aksi tidak dikenal.' });
+  } catch (err) {
+    return jsonResponse({ status: 'error', message: err.message || String(err) });
+  }
+}
+
+function daftarAntrian(nama, keperluan) {
+  const cleanNama = String(nama || '').trim();
+  const cleanKeperluan = (keperluan === 'Restock') ? 'Restock' : 'Checkout';
+  if (!cleanNama) {
+    throw new Error('Nama Jagoan wajib diisi.');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const sheet = getAntrianSheet();
+    const data = sheet.getDataRange().getValues();
+    const today = getToday();
+
+    let count = 0;
+    for (let i = 1; i < data.length; i++) {
+      const tgl = normalizeDateStr(data[i][1]);
+      if (tgl === today && String(data[i][4]).trim() === cleanKeperluan) {
+        count++;
+      }
+    }
+
+    const nextNo = count + 1;
+    const prefix = cleanKeperluan === 'Checkout' ? 'CO' : 'RS';
+    const nomorAntrian = prefix + '-' + String(nextNo).padStart(2, '0');
+    const idTiket = today.replace(/-/g, '') + '-' + nomorAntrian + '-' + Math.floor(100 + Math.random() * 900);
+
+    sheet.appendRow([idTiket, today, getNowTime(), cleanNama, cleanKeperluan, nomorAntrian, 'Menunggu', '', '']);
+
+    return {
+      status: 'ok',
+      idTiket: idTiket,
+      nomorAntrian: nomorAntrian,
+      keperluan: cleanKeperluan,
+      nama: cleanNama
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function cekStatusTiket(idTiket) {
+  const sheet = getAntrianSheet();
+  const data = sheet.getDataRange().getValues();
+  const today = getToday();
+  const targetId = String(idTiket || '').trim();
+
+  let tiketSaya = null;
+  let antrianMenunggu = [];
+  let sedangDilayani = null;
+
+  for (let i = 1; i < data.length; i++) {
+    const tgl = normalizeDateStr(data[i][1]);
+    if (tgl !== today) continue;
+
+    const rowObj = {
+      idTiket: String(data[i][0]).trim(),
+      nama: String(data[i][3] || ''),
+      keperluan: String(data[i][4] || ''),
+      nomor: String(data[i][5] || ''),
+      status: String(data[i][6] || ''),
+      pic: String(data[i][7] || ''),
+      jamSelesai: formatTimeStr(data[i][8])
+    };
+
+    if (rowObj.idTiket === targetId) tiketSaya = rowObj;
+    if (rowObj.status === 'Menunggu') antrianMenunggu.push(rowObj);
+    if (rowObj.status === 'Dilayani') sedangDilayani = rowObj;
+  }
+
+  if (!tiketSaya) return { status: 'not_found' };
+
+  let sisaDiDepan = 0;
+  if (tiketSaya.status === 'Menunggu') {
+    for (let item of antrianMenunggu) {
+      if (item.idTiket === tiketSaya.idTiket) break;
+      if (item.keperluan === tiketSaya.keperluan) sisaDiDepan++;
+    }
+  }
+
+  return {
+    status: 'ok',
+    tiket: tiketSaya,
+    sisaDiDepan: sisaDiDepan,
+    sedangDilayani: sedangDilayani ? `${sedangDilayani.nomor} (${sedangDilayani.nama})` : 'Belum ada'
+  };
+}
+
+function getAdminQueueData() {
+  const sheet = getAntrianSheet();
+  const data = sheet.getDataRange().getValues();
+  const today = getToday();
+
+  let list = [];
+  for (let i = 1; i < data.length; i++) {
+    if (!data[i][0] && !data[i][5]) continue;
+    const tgl = normalizeDateStr(data[i][1]);
+    if (tgl === today) {
+      list.push({
+        idTiket: String(data[i][0]).trim(),
+        jam: formatTimeStr(data[i][2]),
+        nama: String(data[i][3] || ''),
+        keperluan: String(data[i][4] || ''),
+        nomor: String(data[i][5] || ''),
+        status: String(data[i][6] || 'Menunggu'),
+        pic: String(data[i][7] || ''),
+        jamSelesai: formatTimeStr(data[i][8])
+      });
+    }
+  }
+  return list;
+}
+
+function updateStatusAdmin(idTiket, statusBaru, admin) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const sheet = getAntrianSheet();
+    const data = sheet.getDataRange().getValues();
+    const targetId = String(idTiket || '').trim();
+
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]).trim() === targetId) {
+        const row = i + 1;
+        const statusSaatIni = String(data[i][6] || '').trim();
+        const picSaatIni = String(data[i][7] || '').trim();
+
+        if (statusBaru === 'Dilayani' && statusSaatIni === 'Dilayani') {
+          return {
+            status: 'error',
+            message: `Tiket ${data[i][5]} sudah sedang dilayani${picSaatIni ? ' oleh ' + picSaatIni : ''}.`
+          };
+        }
+
+        sheet.getRange(row, 7).setValue(statusBaru);
+        sheet.getRange(row, 8).setValue(admin.nama);
+
+        if (statusBaru === 'Selesai') {
+          sheet.getRange(row, 9).setValue(getNowTime());
+        } else if (statusBaru === 'Dilayani') {
+          sheet.getRange(row, 9).setValue('');
+        }
+
+        return { status: 'ok', pic: admin.nama };
+      }
+    }
+    return { status: 'error', message: 'Tiket tidak ditemukan.' };
+  } finally {
+    lock.releaseLock();
+  }
+}
